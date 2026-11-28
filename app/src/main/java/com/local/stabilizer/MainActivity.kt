@@ -25,7 +25,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnStabilize: Button
     private lateinit var spinnerMode: Spinner
 
-    // 3 pilihan persis seperti CapCut
     private val modes = listOf(
         "Minimal cropping (Crop tipis ~5%, gambar tetap lebar)",
         "Recommended (Seimbang ~12%, paling pas untuk umum)",
@@ -63,7 +62,7 @@ class MainActivity : AppCompatActivity() {
 
         spinnerMode = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, modes)
-            setSelection(1) // Default: Recommended
+            setSelection(1)
         }
 
         btnStabilize = Button(this).apply {
@@ -109,14 +108,12 @@ class MainActivity : AppCompatActivity() {
                     FileOutputStream(inputFile).use { output -> input.copyTo(output) }
                 }
 
-                // Setelan terkunci ala CapCut:
-                // Triple(shakiness, smoothing, zoomPercent, maxShiftPixel)
                 data class Preset(val shakiness: Int, val smoothing: Int, val zoom: Int, val maxShift: Int)
 
                 val preset = when (spinnerMode.selectedItemPosition) {
-                    0 -> Preset(shakiness = 5, smoothing = 10, zoom = 5, maxShift = 28)   // Minimal cropping (~5%)
-                    1 -> Preset(shakiness = 7, smoothing = 24, zoom = 12, maxShift = 65)  // Recommended (~12%)
-                    else -> Preset(shakiness = 9, smoothing = 38, zoom = 20, maxShift = 110) // Most stable (~20%)
+                    0 -> Preset(shakiness = 5, smoothing = 10, zoom = 5, maxShift = 28)
+                    1 -> Preset(shakiness = 7, smoothing = 24, zoom = 12, maxShift = 65)
+                    else -> Preset(shakiness = 9, smoothing = 38, zoom = 20, maxShift = 110)
                 }
 
                 runOnUiThread { tvStatus.text = "Tahap 1/2: Menganalisis gerakan video..." }
@@ -125,18 +122,17 @@ class MainActivity : AppCompatActivity() {
                 val session1 = FFmpegKit.execute(pass1Cmd)
 
                 if (!ReturnCode.isSuccess(session1.returnCode)) {
-                    runOnUiThread { setLoading(false, "Gagal analisis gerak:\n${session1.failStackTrace}") }
+                    runOnUiThread { setLoading(false, "Gagal analisis gerak:\n${session1.output?.takeLast(400)}") }
                     return@Thread
                 }
 
                 runOnUiThread { tvStatus.text = "Tahap 2/2: Menstabilkan video..." }
 
-                // optzoom=0 + zoom tetap mengunci ukuran frame agar tidak zoom maju-mundur dan tidak jadi jelly
                 val pass2Cmd = "-y -i \"${inputFile.absolutePath}\" -vf \"vidstabtransform=input='${trfFile.absolutePath}':smoothing=${preset.smoothing}:optzoom=0:zoom=${preset.zoom}:maxshift=${preset.maxShift}:maxangle=0.05:interpol=bicubic:crop=black,unsharp=5:5:0.5:3:3:0.3\" -c:v libx264 -preset fast -crf 18 -c:a copy \"${outputFile.absolutePath}\""
                 val session2 = FFmpegKit.execute(pass2Cmd)
 
                 if (!ReturnCode.isSuccess(session2.returnCode)) {
-                    runOnUiThread { setLoading(false, "Gagal memproses video:\n${session2.failStackTrace}") }
+                    runOnUiThread { setLoading(false, "Gagal memproses video:\n${session2.output?.takeLast(400)}") }
                     return@Thread
                 }
 
@@ -144,8 +140,8 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     setLoading(false, "Selesai! Tersimpan di Galeri:\n$savedPath")
                 }
-            } catch (e: Exception) {
-                runOnUiThread { setLoading(false, "Error: ${e.message}") }
+            } catch (t: Throwable) {
+                runOnUiThread { setLoading(false, "Error sistem: ${t.javaClass.simpleName} - ${t.message}") }
             }
         }.start()
     }
