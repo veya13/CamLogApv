@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: unzip -q CamZoomHdrPlus.zip
+      - run: unzip -q CameraZoomHdrPlus.zip
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -15,8 +15,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.9
-      - run: gradle -p CamZoomHdrPlus assembleDebug --no-daemon
+      - run: gradle -p CameraZoomHdrPlus assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: CamZoomHdrPlus-apk
-          path: CamZoomHdrPlus/app/build/outputs/apk/debug/*.apk
+          name: CameraZoomHdrPlus-apk
+          path: CameraZoomHdrPlus/app/build/outputs/apk/debug/*.apk
