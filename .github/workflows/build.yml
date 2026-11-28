@@ -20,6 +20,11 @@ jobs:
       - name: Accept Android SDK Licenses
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
+      - name: Download FFmpegKit AAR
+        run: |
+          mkdir -p app/libs
+          curl -L -o app/libs/ffmpeg-kit-full-gpl.aar https://github.com/arthenica/ffmpeg-kit/releases/download/v6.0.LTS/ffmpeg-kit-full-gpl-6.0-2.LTS.aar
+
       - name: Generate Gradle Wrapper & Build APK
         run: |
           gradle wrapper --gradle-version 8.7
