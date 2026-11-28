@@ -99,40 +99,43 @@ class MainActivity : AppCompatActivity() {
         Thread {
             try {
                 val inputFile = File(cacheDir, "input_raw.mp4")
-                val trfFile = File(cacheDir, "transforms.trf")
                 val outputFile = File(cacheDir, "stabilized_out.mp4")
-                if (trfFile.exists()) trfFile.delete()
                 if (outputFile.exists()) outputFile.delete()
 
                 contentResolver.openInputStream(uri)?.use { input ->
                     FileOutputStream(inputFile).use { output -> input.copyTo(output) }
                 }
 
-                data class Preset(val shakiness: Int, val smoothing: Int, val zoom: Int, val maxShift: Int)
+                // Setelan deshake + crop terkunci ala CapCut (anti-jelly, hanya kompensasi translasi X/Y)
+                data class Preset(val rx: Int, val ry: Int, val blockSize: Int, val zoomFactor: String)
 
                 val preset = when (spinnerMode.selectedItemPosition) {
-                    0 -> Preset(shakiness = 5, smoothing = 10, zoom = 5, maxShift = 28)
-                    1 -> Preset(shakiness = 7, smoothing = 24, zoom = 12, maxShift = 65)
-                    else -> Preset(shakiness = 9, smoothing = 38, zoom = 20, maxShift = 110)
+                    0 -> Preset(rx = 16, ry = 16, blockSize = 16, zoomFactor = "1.05")  // Minimal cropping (~5%)
+                    1 -> Preset(rx = 32, ry = 32, blockSize = 16, zoomFactor = "1.12")  // Recommended (~12%)
+                    else -> Preset(rx = 56, ry = 56, blockSize = 24, zoomFactor = "1.20") // Most stable (~20%)
                 }
 
-                runOnUiThread { tvStatus.text = "Tahap 1/2: Menganalisis gerakan video..." }
+                runOnUiThread { tvStatus.text = "Menstabilkan video (mohon tunggu)..." }
 
-                val pass1Cmd = "-y -i \"${inputFile.absolutePath}\" -vf \"vidstabdetect=shakiness=${preset.shakiness}:accuracy=15:result='${trfFile.absolutePath}'\" -f null -"
-                val session1 = FFmpegKit.execute(pass1Cmd)
+                val filterChain =
+                    "deshake=x=-1:y=-1:w=-1:h=-1:rx=${preset.rx}:ry=${preset.ry}:edge=mirror:blocksize=${preset.blockSize}:contrast=125:search=exhaustive," +
+                    "crop=iw/${preset.zoomFactor}:ih/${preset.zoomFactor}," +
+                    "scale=iw*${preset.zoomFactor}:ih*${preset.zoomFactor}:flags=lanczos," +
+                    "unsharp=5:5:0.4:3:3:0.2"
 
-                if (!ReturnCode.isSuccess(session1.returnCode)) {
-                    runOnUiThread { setLoading(false, "Gagal analisis gerak:\n${session1.output?.takeLast(400)}") }
-                    return@Thread
+                // Coba encode hardware Android dulu (h264_mediacodec) agar cepat, fallback ke mpeg4 jika perangkat menolak
+                val hwCmd = "-y -i \"${inputFile.absolutePath}\" -vf \"$filterChain\" -c:v h264_mediacodec -b:v 14M -c:a copy \"${outputFile.absolutePath}\""
+                var session = FFmpegKit.execute(hwCmd)
+
+                if (!ReturnCode.isSuccess(session.returnCode)) {
+                    val swCmd = "-y -i \"${inputFile.absolutePath}\" -vf \"$filterChain\" -c:v mpeg4 -q:v 3 -c:a copy \"${outputFile.absolutePath}\""
+                    session = FFmpegKit.execute(swCmd)
                 }
 
-                runOnUiThread { tvStatus.text = "Tahap 2/2: Menstabilkan video..." }
-
-                val pass2Cmd = "-y -i \"${inputFile.absolutePath}\" -vf \"vidstabtransform=input='${trfFile.absolutePath}':smoothing=${preset.smoothing}:optzoom=0:zoom=${preset.zoom}:maxshift=${preset.maxShift}:maxangle=0.05:interpol=bicubic:crop=black,unsharp=5:5:0.5:3:3:0.3\" -c:v libx264 -preset fast -crf 18 -c:a copy \"${outputFile.absolutePath}\""
-                val session2 = FFmpegKit.execute(pass2Cmd)
-
-                if (!ReturnCode.isSuccess(session2.returnCode)) {
-                    runOnUiThread { setLoading(false, "Gagal memproses video:\n${session2.output?.takeLast(400)}") }
+                if (!ReturnCode.isSuccess(session.returnCode)) {
+                    runOnUiThread {
+                        setLoading(false, "Gagal memproses video:\n${session.output?.takeLast(400)}")
+                    }
                     return@Thread
                 }
 
@@ -141,7 +144,9 @@ class MainActivity : AppCompatActivity() {
                     setLoading(false, "Selesai! Tersimpan di Galeri:\n$savedPath")
                 }
             } catch (t: Throwable) {
-                runOnUiThread { setLoading(false, "Error sistem: ${t.javaClass.simpleName} - ${t.message}") }
+                runOnUiThread {
+                    setLoading(false, "Error sistem: ${t.javaClass.simpleName} - ${t.message}")
+                }
             }
         }.start()
     }
