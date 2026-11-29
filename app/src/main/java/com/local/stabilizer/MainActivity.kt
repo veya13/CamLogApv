@@ -150,10 +150,7 @@ class MainActivity : AppCompatActivity() {
                     else -> Preset(radius = 38, zoom = 1.20f, maxShiftRatio = 0.085f)
                 }
 
-                // Tahap 1 (2% - 35%): Analisis lintasan gerakan kamera secara cepat
                 val transforms = analyzeMotionFast(inputFile, preset.radius, preset.maxShiftRatio)
-
-                // Tahap 2 (36% - 98%): Render GPU OpenGL + Hardware MediaCodec
                 renderWithGpuHardware(inputFile, outputFile, transforms, preset.zoom)
 
                 updateProgress(99, "Menyimpan ke Galeri...")
@@ -178,10 +175,6 @@ class MainActivity : AppCompatActivity() {
 
     data class FrameTransform(val tx: Float, val ty: Float)
 
-    /**
-     * Tahap 1: Analisis gerak menggunakan proyeksi profil intensitas 1D (Integral Projection)
-     * Sangat cepat (milidetik per frame) dan tahan terhadap rolling shutter / jelly effect.
-     */
     private fun analyzeMotionFast(
         inputFile: File,
         smoothRadius: Int,
@@ -197,7 +190,6 @@ class MainActivity : AppCompatActivity() {
         } else 30f
 
         val estimatedFrames = ((durationMs / 1000.0) * fps).toInt().coerceAtLeast(2)
-        // Sampling 15 titik per detik cukup untuk merekonstruksi kurva gerakan kamera yang mulus
         val sampleStepUs = 66_666L
         val numSamples = ((durationMs * 1000L) / sampleStepUs).toInt().coerceAtLeast(2)
 
@@ -254,7 +246,6 @@ class MainActivity : AppCompatActivity() {
         }
         retriever.release()
 
-        // Hitung trajectory kumulatif & haluskan dengan Gaussian filter
         val trajX = FloatArray(numSamples)
         val trajY = FloatArray(numSamples)
         for (i in 1 until numSamples) {
@@ -265,7 +256,6 @@ class MainActivity : AppCompatActivity() {
         val smoothX = gaussianSmooth(trajX, smoothRadius)
         val smoothY = gaussianSmooth(trajY, smoothRadius)
 
-        // Interpolasi ke jumlah frame penuh video
         val result = ArrayList<FrameTransform>(estimatedFrames + 60)
         for (f in 0 until estimatedFrames + 60) {
             val pos = (f.toFloat() / estimatedFrames.coerceAtLeast(1)) * (numSamples - 1)
@@ -336,9 +326,6 @@ class MainActivity : AppCompatActivity() {
         return out
     }
 
-    /**
-     * Tahap 2: Hardware Decode -> OpenGL GPU Shader Transform -> Hardware H.264 Encode + Audio Copy
-     */
     private fun renderWithGpuHardware(
         inputFile: File,
         outputFile: File,
@@ -444,7 +431,6 @@ class MainActivity : AppCompatActivity() {
                     if (doRender) {
                         eglHelper.awaitNewImage()
                         val tf = transforms[frameIdx.coerceIn(0, transforms.lastIndex)]
-                        // Batasi geseran agar pinggir hitam tidak pernah bocor
                         val maxPad = (1f - 1f / zoom) * 0.48f
                         val clampedTx = tf.tx.coerceIn(-maxPad, maxPad)
                         val clampedTy = tf.ty.coerceIn(-maxPad, maxPad)
@@ -508,7 +494,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Salin audio asli secara langsung (tanpa re-encode -> 0.2 detik)
         if (audioTrackIndex >= 0 && muxerAudioTrack >= 0 && muxerStarted) {
             updateProgress(95, "Menggabungkan audio asli...")
             extractor.unselectTrack(videoTrackIndex)
@@ -559,9 +544,6 @@ class MainActivity : AppCompatActivity() {
         return "Movies/Stabilized/$filename"
     }
 
-    /**
-     * Renderer OpenGL ES 2.0 untuk memproses zoom & pergeseran frame langsung di GPU
-     */
     private class EglSurfaceRenderer(surface: Surface, private val width: Int, private val height: Int) {
         private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
         private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -603,12 +585,13 @@ class MainActivity : AppCompatActivity() {
             val configs = arrayOfNulls<EGLConfig>(1)
             val numConfigs = IntArray(1)
             EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0)
+            val chosenConfig = configs[0] ?: throw RuntimeException("EGLConfig tidak tersedia")
 
             val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
-            eglContext = EGL14.eglCreateContext(eglDisplay, configs[0], EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
+            eglContext = EGL14.eglCreateContext(eglDisplay, chosenConfig, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
 
             val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
-            eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, configs[0], surface, surfaceAttribs, 0)
+            eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, chosenConfig, surface, surfaceAttribs, 0)
             EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
 
             setupGl()
