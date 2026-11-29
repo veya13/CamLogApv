@@ -430,7 +430,8 @@ class MainActivity : AppCompatActivity() {
 
                     if (doRender) {
                         eglHelper.awaitNewImage()
-                        val tf = transforms[frameIdx.coerceIn(0, transforms.lastIndex)]
+                        val safeIdx = frameIdx.coerceIn(0, transforms.lastIndex)
+                        val tf = transforms.get(safeIdx)
                         val maxPad = (1f - 1f / zoom) * 0.48f
                         val clampedTx = tf.tx.coerceIn(-maxPad, maxPad)
                         val clampedTy = tf.ty.coerceIn(-maxPad, maxPad)
