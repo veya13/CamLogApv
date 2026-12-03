@@ -11,8 +11,8 @@ android {
         applicationId = "com.custom.camlogapv"
         minSdk = 31
         targetSdk = 35
-        versionCode = 10
-        versionName = "10.0"
+        versionCode = 13
+        versionName = "13.0"
     }
 
     buildTypes {
