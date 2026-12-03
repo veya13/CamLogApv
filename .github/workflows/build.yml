@@ -1,15 +1,16 @@
-name: Build Stabilizer APK
+name: Build CamLogAPV Vector APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -17,17 +18,21 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Accept Android SDK Licenses
-        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
 
-      - name: Generate Gradle Wrapper & Build APK
+      - name: Build Debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Prepare APK
         run: |
-          gradle wrapper --gradle-version 8.7
-          chmod +x gradlew
-          ./gradlew assembleDebug
+          APK_PATH=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          cp "$APK_PATH" app/build/outputs/apk/debug/CamLogAPV.apk
 
-      - name: Upload APK
+      - name: Upload CamLogAPV APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: StabilizerApp-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: CamLogAPV-APK
+          path: app/build/outputs/apk/debug/CamLogAPV.apk
