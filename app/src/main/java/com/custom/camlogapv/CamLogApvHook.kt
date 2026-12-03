@@ -2,11 +2,19 @@ package com.custom.camlogapv
 
 import android.app.AndroidAppHelper
 import android.content.pm.ActivityInfo
+import android.graphics.ImageFormat
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.DynamicRangeProfiles
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaCrypto
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Bundle
 import android.view.Surface
 import android.view.SurfaceControl
@@ -23,21 +31,23 @@ import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
 
 class CamLogApvHook : IXposedHookLoadPackage {
 
     companion object {
         private const val TAG = "[CamLogAPV]"
-        private const val OUTPUT_CAM_XML_NAME = "camlogapv_v13_camera_feature.xml"
-        private const val OUTPUT_FLT_XML_NAME = "camlogapv_v13_floating_feature.xml"
+        private const val OUTPUT_CAM_XML_NAME = "camlogapv_camera_feature.xml"
+        private const val OUTPUT_FLT_XML_NAME = "camlogapv_floating_feature.xml"
 
         // --- Feature Toggles (Aligned with Galaxy S26 Ultra SM-S948U) ---
         private const val ENABLE_LOG_VIDEO = true
         private const val ENABLE_HLG_HDR_ICON = true
         private const val ENABLE_APV_CODEC = true
 
-        // Remaps non-native RecordingDrMode (1=HDR10, 3=HLG, 5=LOG10) -> 0 (MODE_SDR) at the HAL
-        // boundary so non-S26U HALs (e.g. S21 Ultra) never throw "Warning: Unknown error occurred".
+        // Remaps non-native RecordingDrMode (1=HDR10, 3=HLG, 5=LOG10) -> 0 (MODE_SDR) and
+        // clamps Camera2 DynamicRangeProfiles / YCBCR_P010 streams so S21U HAL never throws
+        // "Warning: Unknown error occurred" when toggling top-bar HDR or LOG.
         private const val REMAP_UNSUPPORTED_DR_TO_SDR_FOR_HAL = true
 
         // Prevents Android 15/16 EDR/HDR headroom from boosting screen brightness in viewfinder
@@ -82,6 +92,9 @@ class CamLogApvHook : IXposedHookLoadPackage {
         private val loggedDrValues: MutableSet<Int> =
             Collections.newSetFromMap(ConcurrentHashMap())
 
+        private val hookedCallbacks: MutableSet<String> =
+            Collections.newSetFromMap(ConcurrentHashMap())
+
         @Volatile
         private var lastDrMode: Int = 0
     }
@@ -94,7 +107,7 @@ class CamLogApvHook : IXposedHookLoadPackage {
             return
         }
 
-        XposedBridge.log("$TAG hook v13 (S26U Log+HDR+APV) loaded in ${lpparam.packageName}")
+        XposedBridge.log("$TAG hook (S26U Log+HDR+APV) loaded in ${lpparam.packageName}")
 
         hookSemFloatingFeature(lpparam.classLoader)
         hookFeatureXmlFiles(lpparam.packageName)
@@ -107,6 +120,7 @@ class CamLogApvHook : IXposedHookLoadPackage {
             hookMediaCodecMetadata()
             if (REMAP_UNSUPPORTED_DR_TO_SDR_FOR_HAL) {
                 hookRecordingDrMode(lpparam.classLoader)
+                hookCamera2HdrStreams()
             }
         }
     }
@@ -358,6 +372,128 @@ class CamLogApvHook : IXposedHookLoadPackage {
         }
     }
 
+    private fun hookCamera2HdrStreams() {
+        // 1. Clamp OutputConfiguration.setDynamicRangeProfile(long) -> STANDARD (1L)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                XposedHelpers.findAndHookMethod(
+                    OutputConfiguration::class.java,
+                    "setDynamicRangeProfile",
+                    Long::class.javaPrimitiveType,
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val profile = param.args[0] as? Long ?: return
+                            if (profile != DynamicRangeProfiles.STANDARD) {
+                                XposedBridge.log("$TAG OutputConfiguration.setDynamicRangeProfile($profile) -> STANDARD (1L) [dr=$lastDrMode]")
+                                param.args[0] = DynamicRangeProfiles.STANDARD
+                            }
+                        }
+                    }
+                )
+                XposedBridge.log("$TAG OutputConfiguration.setDynamicRangeProfile hook installed")
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG OutputConfiguration.setDynamicRangeProfile hook skipped: ${t.message}")
+            }
+        }
+
+        // 2. Intercept SessionConfiguration creation to sanitize OutputConfigurations & log session failures
+        try {
+            XposedHelpers.findAndHookConstructor(
+                SessionConfiguration::class.java,
+                Int::class.javaPrimitiveType,
+                List::class.java,
+                Executor::class.java,
+                CameraCaptureSession.StateCallback::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val outputs = param.args[1] as? List<*> ?: return
+                        val summary = ArrayList<String>(outputs.size)
+                        for (item in outputs) {
+                            val oc = item as? OutputConfiguration ?: continue
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                val profile = oc.dynamicRangeProfile
+                                if (profile != DynamicRangeProfiles.STANDARD) {
+                                    XposedBridge.log("$TAG SessionConfiguration clamped OutputConfiguration profile $profile -> 1L")
+                                    oc.dynamicRangeProfile = DynamicRangeProfiles.STANDARD
+                                }
+                                summary.add("surf=${oc.surface != null},dr=${oc.dynamicRangeProfile}")
+                            } else {
+                                summary.add("surf=${oc.surface != null}")
+                            }
+                        }
+                        if (lastDrMode != 0) {
+                            XposedBridge.log("$TAG SessionConfiguration (dr=$lastDrMode, type=${param.args[0]}): $summary")
+                        }
+
+                        val cb = param.args[3] ?: return
+                        val cbClass = cb.javaClass
+                        if (hookedCallbacks.add(cbClass.name)) {
+                            try {
+                                XposedHelpers.findAndHookMethod(
+                                    cbClass,
+                                    "onConfigureFailed",
+                                    CameraCaptureSession::class.java,
+                                    object : XC_MethodHook() {
+                                        override fun beforeHookedMethod(p: MethodHookParam) {
+                                            XposedBridge.log("$TAG CRITICAL: onConfigureFailed fired! lastDrMode=$lastDrMode outputs=$summary")
+                                        }
+                                    }
+                                )
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                }
+            )
+            XposedBridge.log("$TAG SessionConfiguration hook installed")
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG SessionConfiguration hook skipped: ${t.message}")
+        }
+
+        // 3. Remap ImageFormat.YCBCR_P010 (54) -> YUV_420_888 (35) on ImageReader so S21U HAL accepts stream
+        try {
+            val p010Format = 54 // ImageFormat.YCBCR_P010
+            XposedHelpers.findAndHookMethod(
+                ImageReader::class.java,
+                "newInstance",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val fmt = param.args[2] as? Int ?: return
+                        if (fmt == p010Format) {
+                            XposedBridge.log("$TAG ImageReader.newInstance(4-arg) YCBCR_P010(54) -> YUV_420_888(35) [dr=$lastDrMode]")
+                            param.args[2] = ImageFormat.YUV_420_888
+                        }
+                    }
+                }
+            )
+            XposedHelpers.findAndHookMethod(
+                ImageReader::class.java,
+                "newInstance",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val fmt = param.args[2] as? Int ?: return
+                        if (fmt == p010Format) {
+                            XposedBridge.log("$TAG ImageReader.newInstance(5-arg) YCBCR_P010(54) -> YUV_420_888(35) [dr=$lastDrMode]")
+                            param.args[2] = ImageFormat.YUV_420_888
+                        }
+                    }
+                }
+            )
+            XposedBridge.log("$TAG ImageReader P010 hook installed")
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG ImageReader P010 hook skipped: ${t.message}")
+        }
+    }
+
     private fun hookDisplayHdrBoost() {
         // 1. Legacy Window.setColorMode(COLOR_MODE_HDR)
         try {
@@ -453,9 +589,7 @@ class CamLogApvHook : IXposedHookLoadPackage {
 
                         XposedBridge.log("$TAG MediaCodec.configure (dr=$lastDrMode) mime=$mime format=$format")
 
-                        // When recording Log (dr == 5) or non-HDR10+, prevent HDR10+/HLG VUI tags
-                        // (BT.2020 + PQ/HLG) so the clip stays true flat Rec.709 10-bit Log without
-                        // turning yellow or triggering HDR playback screen boost.
+                        // Prevent HDR10+/HLG VUI tags (BT.2020 + PQ/HLG) unless native HDR10+ (dr == 2)
                         if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC && lastDrMode != 2) {
                             val profile = if (format.containsKey(MediaFormat.KEY_PROFILE)) {
                                 format.getInteger(MediaFormat.KEY_PROFILE)
