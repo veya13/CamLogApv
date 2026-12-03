@@ -4,10 +4,13 @@ import android.app.AndroidAppHelper
 import android.content.pm.ActivityInfo
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaCrypto
 import android.media.MediaFormat
 import android.os.Bundle
 import android.view.Surface
+import android.view.SurfaceControl
+import android.view.SurfaceView
 import android.view.Window
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
@@ -16,43 +19,51 @@ import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.io.File
 import java.io.FileInputStream
+import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 
 class CamLogApvHook : IXposedHookLoadPackage {
 
     companion object {
         private const val TAG = "[CamLogAPV]"
-        private const val OUTPUT_CAM_XML_NAME = "camlogapv_camera_feature.xml"
-        private const val OUTPUT_FLT_XML_NAME = "camlogapv_floating_feature.xml"
+        private const val OUTPUT_CAM_XML_NAME = "camlogapv_v13_camera_feature.xml"
+        private const val OUTPUT_FLT_XML_NAME = "camlogapv_v13_floating_feature.xml"
 
-        // Set to true ONLY if tapping the LOG pill causes "Unknown error occurred" on your HAL
-        private const val REMAP_LOG10_TO_SDR_FOR_HAL = false
+        // --- Feature Toggles (Aligned with Galaxy S26 Ultra SM-S948U) ---
+        private const val ENABLE_LOG_VIDEO = true
+        private const val ENABLE_HLG_HDR_ICON = true
+        private const val ENABLE_APV_CODEC = true
 
-        // Enable Log Video + Preview LUT + Pro Video tools ONLY (NO HLG / NO APV)
-        private val CAMERA_ENABLE_FLAGS = listOf(
-            "SUPPORT_LOG_VIDEO",
+        // Remaps non-native RecordingDrMode (1=HDR10, 3=HLG, 5=LOG10) -> 0 (MODE_SDR) at the HAL
+        // boundary so non-S26U HALs (e.g. S21 Ultra) never throw "Warning: Unknown error occurred".
+        private const val REMAP_UNSUPPORTED_DR_TO_SDR_FOR_HAL = true
+
+        // Prevents Android 15/16 EDR/HDR headroom from boosting screen brightness in viewfinder
+        private const val BLOCK_EDR_SCREEN_BRIGHTNESS_BOOST = true
+
+        // Exact S26 Ultra camera-feature.xml flags for Log, Preview LUT & Pro Video tools
+        private val S26U_CAMERA_BASE_FLAGS = listOf(
             "SUPPORT_PREVIEW_LUT",
             "SUPPORT_HISTOGRAM",
             "SUPPORT_PRO_VIDEO_FOCUS_PEAKING",
             "SUPPORT_PRO_WHITE_BALANCE_TINT",
             "SUPPORT_VIDEO_MODE_ZOOM_ROCKER",
             "SUPPORT_DEFAULT_HEVC",
-            "SUPPORT_VIDEO_HIGH_BITRATE"
+            "SUPPORT_VIDEO_HIGH_BITRATE",
+            "SUPPORT_CAMERA_ASSISTANT_TOUCH_AF_AE_IN_PRO_VIDEO_MODE",
+            "SUPPORT_CAMERA_ASSISTANT_VIDEO_SOFTENING",
+            "SUPPORT_CAMERA_ASSISTANT_FOCUS_PEAKING"
         )
 
-        // Explicitly disable HLG & APV so Video mode does not auto-enable HDR (HLG) or APV streams
-        private val CAMERA_DISABLE_FLAGS = listOf(
-            "SUPPORT_HLG",
-            "SUPPORT_APV"
-        )
-
-        // Exact floating_feature.xml string configs from S26 Ultra
-        private val FLOATING_STRINGS = mapOf(
+        // Exact S26 Ultra floating_feature.xml string configs
+        private val S26U_FLOATING_STRINGS = mapOf(
             "SEC_FLOATING_FEATURE_CAMERA_CONFIG_LOG_VIDEO" to "V1.0"
         )
 
-        // Exact floating_feature.xml boolean configs from S26 Ultra
-        private val FLOATING_BOOLEANS = mapOf(
+        // Exact S26 Ultra floating_feature.xml boolean configs
+        private val S26U_FLOATING_BOOLEANS = mapOf(
             "SEC_FLOATING_FEATURE_GALLERY_SUPPORT_LOG_CORRECT_COLOR" to true,
             "SEC_FLOATING_FEATURE_MMFW_SUPPORT_HDR2SDR" to true,
             "SEC_FLOATING_FEATURE_MMFW_SUPPORT_HDR2SDR_MAX_8K" to true,
@@ -64,6 +75,15 @@ class CamLogApvHook : IXposedHookLoadPackage {
         private val isPatching = object : ThreadLocal<Boolean>() {
             override fun initialValue(): Boolean = false
         }
+
+        private val loggedFloatingKeys: MutableSet<String> =
+            Collections.newSetFromMap(ConcurrentHashMap())
+
+        private val loggedDrValues: MutableSet<Int> =
+            Collections.newSetFromMap(ConcurrentHashMap())
+
+        @Volatile
+        private var lastDrMode: Int = 0
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -74,17 +94,31 @@ class CamLogApvHook : IXposedHookLoadPackage {
             return
         }
 
-        XposedBridge.log("$TAG hook v10 installed in ${lpparam.packageName}")
+        XposedBridge.log("$TAG hook v13 (S26U Log+HDR+APV) loaded in ${lpparam.packageName}")
 
         hookSemFloatingFeature(lpparam.classLoader)
         hookFeatureXmlFiles(lpparam.packageName)
 
         if (lpparam.packageName == "com.sec.android.app.camera") {
-            hookWindowColorMode()
+            logApvCodecAvailability()
+            if (BLOCK_EDR_SCREEN_BRIGHTNESS_BOOST) {
+                hookDisplayHdrBoost()
+            }
             hookMediaCodecMetadata()
-            if (REMAP_LOG10_TO_SDR_FOR_HAL) {
+            if (REMAP_UNSUPPORTED_DR_TO_SDR_FOR_HAL) {
                 hookRecordingDrMode(lpparam.classLoader)
             }
+        }
+    }
+
+    private fun logApvCodecAvailability() {
+        try {
+            val encoders = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+                .filter { it.isEncoder && it.supportedTypes.any { t -> t.equals("video/apv", ignoreCase = true) } }
+                .map { "${it.name}(hw=${it.isHardwareAccelerated})" }
+            XposedBridge.log("$TAG MediaCodec video/apv encoders: ${encoders.ifEmpty { listOf("NONE") }}")
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG MediaCodecList check failed: ${t.message}")
         }
     }
 
@@ -167,35 +201,71 @@ class CamLogApvHook : IXposedHookLoadPackage {
         return cacheDir
     }
 
+    private fun setOrAppendCameraFlag(
+        xml: String,
+        flagName: String,
+        enabled: Boolean,
+        missingBuilder: StringBuilder
+    ): String {
+        val targetStr = if (enabled) "true" else "false"
+        val regex = Regex("""(<local\s+name="$flagName"\s+value=")(true|false)(")""")
+        return if (regex.containsMatchIn(xml)) {
+            xml.replace(regex, "$1$targetStr$3")
+        } else {
+            missingBuilder.append("""    <local name="$flagName" value="$targetStr"/>""").append("\n")
+            xml
+        }
+    }
+
     private fun buildPatchedCameraXml(sourceFile: File, packageName: String): File? {
         isPatching.set(true)
         return try {
             val outFile = File(resolveCacheDir(packageName), OUTPUT_CAM_XML_NAME)
             var xmlContent = sourceFile.readText(Charsets.UTF_8)
 
-            // Do NOT force hlg="true" or apv="true" on camcorder lines; keep device native profiles
-            xmlContent = xmlContent
-                .replace(Regex("""\bhlg="true""""), """hlg="false"""")
-                .replace(Regex("""\bapv="true""""), """apv="false"""")
-
-            val missingTags = StringBuilder()
-
-            for (flag in CAMERA_ENABLE_FLAGS) {
-                val falseRegex = Regex("""(<local\s+name="$flag"\s+value=")false(")""")
-                if (xmlContent.contains("""name="$flag"""")) {
-                    xmlContent = xmlContent.replace(falseRegex, "$1true$2")
+            // Match S26 Ultra camcorder resolution feature maps:
+            // - hlg="true" on all profiles except 240FPS when ENABLE_HLG_HDR_ICON=true
+            // - apv="true" on all profiles except 240FPS when ENABLE_APV_CODEC=true
+            // - external-storage-support="true" so APV works on internal storage without USB SSD
+            xmlContent = xmlContent.lines().joinToString("\n") { line ->
+                if (!line.contains("_CAMCORDER_RESOLUTION_FEATURE_MAP_")) {
+                    line
                 } else {
-                    missingTags.append("""    <local name="$flag" value="true"/>""").append("\n")
+                    var updated = line
+                    val is240Fps = line.contains("240FPS")
+
+                    val wantHlg = ENABLE_HLG_HDR_ICON && !is240Fps
+                    val hlgVal = if (wantHlg) """hlg="true"""" else """hlg="false""""
+                    updated = when {
+                        updated.contains("""hlg="""") -> updated.replace(Regex("""\bhlg="(true|false)""""), hlgVal)
+                        updated.contains("""hdr="""") -> updated.replace(Regex("""(hdr="(?:true|false)")"""), """$1 $hlgVal""")
+                        else -> updated
+                    }
+
+                    val wantApv = ENABLE_APV_CODEC && !is240Fps
+                    val apvVal = if (wantApv) """apv="true"""" else """apv="false""""
+                    updated = when {
+                        updated.contains("""apv="""") -> updated.replace(Regex("""\bapv="(true|false)""""), apvVal)
+                        updated.contains("""hlg="""") -> updated.replace(Regex("""(hlg="(?:true|false)")"""), """$1 $apvVal""")
+                        else -> updated
+                    }
+
+                    if (ENABLE_APV_CODEC && !is240Fps && updated.contains("""external-storage-support="false"""")) {
+                        updated = updated.replace("""external-storage-support="false"""", """external-storage-support="true"""")
+                    }
+
+                    updated
                 }
             }
 
-            for (flag in CAMERA_DISABLE_FLAGS) {
-                val trueRegex = Regex("""(<local\s+name="$flag"\s+value=")true(")""")
-                if (xmlContent.contains("""name="$flag"""")) {
-                    xmlContent = xmlContent.replace(trueRegex, "$1false$2")
-                } else {
-                    missingTags.append("""    <local name="$flag" value="false"/>""").append("\n")
-                }
+            val missingTags = StringBuilder()
+
+            xmlContent = setOrAppendCameraFlag(xmlContent, "SUPPORT_LOG_VIDEO", ENABLE_LOG_VIDEO, missingTags)
+            xmlContent = setOrAppendCameraFlag(xmlContent, "SUPPORT_HLG", ENABLE_HLG_HDR_ICON, missingTags)
+            xmlContent = setOrAppendCameraFlag(xmlContent, "SUPPORT_APV", ENABLE_APV_CODEC, missingTags)
+
+            for (flag in S26U_CAMERA_BASE_FLAGS) {
+                xmlContent = setOrAppendCameraFlag(xmlContent, flag, true, missingTags)
             }
 
             if (missingTags.isNotEmpty() && xmlContent.contains("</resources>")) {
@@ -203,7 +273,7 @@ class CamLogApvHook : IXposedHookLoadPackage {
             }
 
             outFile.writeText(xmlContent, Charsets.UTF_8)
-            XposedBridge.log("$TAG Patched camera-feature.xml (HLG=false, APV=false, LOG=true) -> ${outFile.absolutePath}")
+            XposedBridge.log("$TAG Patched camera-feature.xml (LOG=$ENABLE_LOG_VIDEO, HLG_ICON=$ENABLE_HLG_HDR_ICON, APV=$ENABLE_APV_CODEC)")
             outFile
         } catch (t: Throwable) {
             XposedBridge.log("$TAG Camera XML patch error: ${t.message}")
@@ -221,7 +291,7 @@ class CamLogApvHook : IXposedHookLoadPackage {
 
             val missingTags = StringBuilder()
 
-            for ((key, value) in FLOATING_STRINGS) {
+            for ((key, value) in S26U_FLOATING_STRINGS) {
                 val tagRegex = Regex("""<$key>.*?</$key>""", RegexOption.DOT_MATCHES_ALL)
                 if (tagRegex.containsMatchIn(xmlContent)) {
                     xmlContent = xmlContent.replace(tagRegex, "<$key>$value</$key>")
@@ -230,7 +300,7 @@ class CamLogApvHook : IXposedHookLoadPackage {
                 }
             }
 
-            for ((key, value) in FLOATING_BOOLEANS) {
+            for ((key, value) in S26U_FLOATING_BOOLEANS) {
                 val strVal = if (value) "TRUE" else "FALSE"
                 val tagRegex = Regex("""<$key>.*?</$key>""", RegexOption.DOT_MATCHES_ALL)
                 if (tagRegex.containsMatchIn(xmlContent)) {
@@ -270,18 +340,26 @@ class CamLogApvHook : IXposedHookLoadPackage {
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val value = param.result as? Int ?: return
-                        if (value == 5) { // MODE_LOG10 -> MODE_SDR (0) for HAL compatibility
+                        lastDrMode = value
+                        if (loggedDrValues.add(value)) {
+                            XposedBridge.log("$TAG RecordingDrMode observed: $value")
+                        }
+                        // 0 = SDR, 2 = HDR10+ (supported natively on S21U).
+                        // Remap 1 (HDR10), 3 (HLG), 4, 5 (LOG10) -> 0 (SDR) so HAL stream config succeeds.
+                        if (value != 0 && value != 2) {
                             param.result = 0
                         }
                     }
                 }
             )
+            XposedBridge.log("$TAG RecordingDrMode hook installed")
         } catch (t: Throwable) {
             XposedBridge.log("$TAG RecordingDrMode hook skipped: ${t.message}")
         }
     }
 
-    private fun hookWindowColorMode() {
+    private fun hookDisplayHdrBoost() {
+        // 1. Legacy Window.setColorMode(COLOR_MODE_HDR)
         try {
             XposedHelpers.findAndHookMethod(
                 Window::class.java,
@@ -298,6 +376,62 @@ class CamLogApvHook : IXposedHookLoadPackage {
             )
         } catch (t: Throwable) {
             XposedBridge.log("$TAG Window.setColorMode hook skipped: ${t.message}")
+        }
+
+        // 2. Android 15/16 Window.setDesiredHdrHeadroom(float)
+        try {
+            XposedHelpers.findAndHookMethod(
+                Window::class.java,
+                "setDesiredHdrHeadroom",
+                Float::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val headroom = param.args[0] as? Float ?: return
+                        if (headroom > 1.0f || headroom == 0.0f) {
+                            param.args[0] = 1.0f
+                        }
+                    }
+                }
+            )
+        } catch (_: Throwable) {
+        }
+
+        // 3. Android 15/16 SurfaceView.setDesiredHdrHeadroom(float)
+        try {
+            XposedHelpers.findAndHookMethod(
+                SurfaceView::class.java,
+                "setDesiredHdrHeadroom",
+                Float::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val headroom = param.args[0] as? Float ?: return
+                        if (headroom > 1.0f || headroom == 0.0f) {
+                            param.args[0] = 1.0f
+                        }
+                    }
+                }
+            )
+        } catch (_: Throwable) {
+        }
+
+        // 4. Android 14/15/16 SurfaceControl.Transaction.setExtendedRangeBrightness
+        try {
+            XposedHelpers.findAndHookMethod(
+                SurfaceControl.Transaction::class.java,
+                "setExtendedRangeBrightness",
+                SurfaceControl::class.java,
+                Float::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val currentRatio = param.args[1] as? Float ?: 1.0f
+                        val desiredRatio = param.args[2] as? Float ?: 1.0f
+                        if (currentRatio > 1.0f) param.args[1] = 1.0f
+                        if (desiredRatio > 1.0f) param.args[2] = 1.0f
+                    }
+                }
+            )
+        } catch (_: Throwable) {
         }
     }
 
@@ -317,7 +451,12 @@ class CamLogApvHook : IXposedHookLoadPackage {
                             format.getString(MediaFormat.KEY_MIME)
                         } else null
 
-                        if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC) {
+                        XposedBridge.log("$TAG MediaCodec.configure (dr=$lastDrMode) mime=$mime format=$format")
+
+                        // When recording Log (dr == 5) or non-HDR10+, prevent HDR10+/HLG VUI tags
+                        // (BT.2020 + PQ/HLG) so the clip stays true flat Rec.709 10-bit Log without
+                        // turning yellow or triggering HDR playback screen boost.
+                        if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC && lastDrMode != 2) {
                             val profile = if (format.containsKey(MediaFormat.KEY_PROFILE)) {
                                 format.getInteger(MediaFormat.KEY_PROFILE)
                             } else 0
@@ -330,6 +469,15 @@ class CamLogApvHook : IXposedHookLoadPackage {
                                     MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
                                 )
                             }
+
+                            format.setInteger(
+                                MediaFormat.KEY_COLOR_STANDARD,
+                                MediaFormat.COLOR_STANDARD_BT709
+                            )
+                            format.setInteger(
+                                MediaFormat.KEY_COLOR_TRANSFER,
+                                MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                            )
 
                             for (hdrKey in listOf("hdr10-plus-info", "hdr-static-info")) {
                                 if (format.containsKey(hdrKey)) {
@@ -350,6 +498,7 @@ class CamLogApvHook : IXposedHookLoadPackage {
                 Bundle::class.java,
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (lastDrMode == 2) return
                         val bundle = param.args[0] as? Bundle ?: return
                         bundle.remove("hdr10-plus-info")
                         bundle.remove("hdr-static-info")
@@ -361,31 +510,49 @@ class CamLogApvHook : IXposedHookLoadPackage {
         }
     }
 
+    private fun logFloatingOnce(key: String, value: Any?) {
+        if (loggedFloatingKeys.add(key)) {
+            XposedBridge.log("$TAG SemFloatingFeature: $key -> $value")
+        }
+    }
+
     private fun hookSemFloatingFeature(classLoader: ClassLoader) {
         try {
-            val floatingFeatureClass = XposedHelpers.findClass(
-                "com.samsung.android.feature.SemFloatingFeature",
-                classLoader
-            )
+            val classes = LinkedHashSet<Class<*>>()
+            XposedHelpers.findClassIfExists("com.samsung.android.feature.SemFloatingFeature", classLoader)
+                ?.let { classes.add(it) }
+            XposedHelpers.findClassIfExists("com.samsung.android.feature.SemFloatingFeature", null)
+                ?.let { classes.add(it) }
+
+            if (classes.isEmpty()) {
+                XposedBridge.log("$TAG SemFloatingFeature class not found")
+                return
+            }
 
             val boolHook = object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    val rawKey = param.args[0] as? String ?: return
+                    val rawKey = param.args.firstOrNull() as? String ?: return
                     val key = rawKey.uppercase()
 
-                    FLOATING_BOOLEANS[key]?.let { forced ->
+                    S26U_FLOATING_BOOLEANS[key]?.let { forced ->
                         param.result = forced
+                        logFloatingOnce(key, forced)
                         return
                     }
 
                     when {
                         key.contains("LOG_VIDEO") || key.contains("VIDEO_LOG") ||
                             key.contains("LOG_CORRECT_COLOR") || key == "SUPPORT_LOG_VIDEO" -> {
-                            param.result = true
+                            param.result = ENABLE_LOG_VIDEO
+                            logFloatingOnce(key, ENABLE_LOG_VIDEO)
                         }
-                        key.contains("APV") || key.contains("HLG") ||
-                            key.contains("HW_HDR") || key.contains("HDR_EFFECT") -> {
-                            param.result = false
+                        key.contains("APV") -> {
+                            param.result = ENABLE_APV_CODEC
+                            logFloatingOnce(key, ENABLE_APV_CODEC)
+                        }
+                        key.contains("HLG") -> {
+                            param.result = ENABLE_HLG_HDR_ICON
+                            logFloatingOnce(key, ENABLE_HLG_HDR_ICON)
                         }
                     }
                 }
@@ -393,31 +560,30 @@ class CamLogApvHook : IXposedHookLoadPackage {
 
             val stringHook = object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    val rawKey = param.args[0] as? String ?: return
+                    val rawKey = param.args.firstOrNull() as? String ?: return
                     val key = rawKey.uppercase()
 
-                    FLOATING_STRINGS[key]?.let { forced ->
+                    S26U_FLOATING_STRINGS[key]?.let { forced ->
                         param.result = forced
+                        logFloatingOnce(key, forced)
                         return
                     }
+                }
+            }
 
-                    val current = param.result as? String ?: return
-                    if (key == "SEC_FLOATING_FEATURE_CAMERA_CONFIG_SDK_FEATURE_INFO") {
-                        param.result = current
-                            .split(",")
-                            .filterNot { it.trim().equals("video_hdr", ignoreCase = true) }
-                            .joinToString(",")
+            val hookedMethods = HashSet<Method>()
+            for (clazz in classes) {
+                for (method in clazz.declaredMethods) {
+                    if (Modifier.isAbstract(method.modifiers)) continue
+                    if (!hookedMethods.add(method)) continue
+                    // SemFloatingFeature.getBoolean / getString are INSTANCE methods!
+                    when (method.name) {
+                        "getBoolean" -> XposedBridge.hookMethod(method, boolHook)
+                        "getString" -> XposedBridge.hookMethod(method, stringHook)
                     }
                 }
             }
-
-            for (method in floatingFeatureClass.declaredMethods) {
-                if (!Modifier.isStatic(method.modifiers)) continue
-                when (method.name) {
-                    "getBoolean" -> XposedBridge.hookMethod(method, boolHook)
-                    "getString" -> XposedBridge.hookMethod(method, stringHook)
-                }
-            }
+            XposedBridge.log("$TAG SemFloatingFeature hooked (${hookedMethods.size} methods)")
         } catch (t: Throwable) {
             XposedBridge.log("$TAG SemFloatingFeature hook skipped: ${t.message}")
         }
