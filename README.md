@@ -1,1 +1,3 @@
-# CamLogApv
+# CamLogAPV v9
+
+Builds `CamLogAPV.apk` for Vector / LSPosed combining exact S26 Ultra `camera-feature.xml` AND `floating_feature.xml` keys (`SEC_FLOATING_FEATURE_CAMERA_CONFIG_LOG_VIDEO=V1.0`, `SEC_FLOATING_FEATURE_GALLERY_SUPPORT_LOG_CORRECT_COLOR=TRUE`, `SUPPORT_LOG_VIDEO`, `SUPPORT_HLG`, `SUPPORT_APV`, `SUPPORT_PREVIEW_LUT`).
